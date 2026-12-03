@@ -1,0 +1,18 @@
+{
+  "name": "teewer",
+  "version": "1.0.0",
+  "description": "Тээвэр — 16-р хороолол → Драгон (Тулга тээш) ачаа тээврийн сайт, real-time",
+  "main": "server.js",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  }
+}
