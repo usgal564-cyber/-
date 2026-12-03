@@ -7,7 +7,21 @@
 const fs = require('fs');
 const path = require('path');
 
-const DEFAULT_SETTINGS = { phone: '90108338', address: 'Гэгээ-39', capacity: 20 };
+// Долоо хоногийн хуваарь — индекс нь JS getDay(): 0=Ням, 1=Даваа ... 6=Бямба
+//   'go'      = дайвар ачаа хөдөө рүү явна (багтаамжтай)
+//   'receive' = амралтын өдөр, гэхдээ бараа хүлээн авна
+//   'off'     = бүтэн амарна
+const MODES = ['go', 'receive', 'off'];
+const DEFAULT_SCHEDULE = ['off', 'go', 'go', 'receive', 'go', 'go', 'off'];
+const DEFAULT_SETTINGS = { phone: '90108338', address: 'Гэгээ-39', capacity: 20, schedule: DEFAULT_SCHEDULE };
+
+function parseSchedule(v) {
+  try {
+    const a = typeof v === 'string' ? JSON.parse(v) : v;
+    if (Array.isArray(a) && a.length === 7 && a.every((m) => MODES.includes(m))) return a;
+  } catch (_) { /* default */ }
+  return [...DEFAULT_SCHEDULE];
+}
 
 class FullError extends Error {
   constructor(left, closed) {
@@ -62,6 +76,10 @@ function createPgStore(url) {
         );
         CREATE INDEX IF NOT EXISTS entries_date_idx ON entries(date);
       `);
+      // Өмнө нь үүссэн өгөгдлийн санд хуваарийн багана нэмнэ (байвал алгасна)
+      await pool.query(
+        `ALTER TABLE settings ADD COLUMN IF NOT EXISTS schedule text NOT NULL DEFAULT '${JSON.stringify(DEFAULT_SCHEDULE)}'`
+      );
       await pool.query(
         `INSERT INTO settings (id, phone, address, capacity) VALUES (1, $1, $2, $3)
          ON CONFLICT (id) DO NOTHING`,
@@ -70,13 +88,15 @@ function createPgStore(url) {
     },
 
     async getSettings() {
-      const r = await pool.query('SELECT phone, address, capacity FROM settings WHERE id = 1');
-      return r.rows[0] || { ...DEFAULT_SETTINGS };
+      const r = await pool.query('SELECT phone, address, capacity, schedule FROM settings WHERE id = 1');
+      const row = r.rows[0];
+      if (!row) return { ...DEFAULT_SETTINGS, schedule: [...DEFAULT_SCHEDULE] };
+      return { phone: row.phone, address: row.address, capacity: row.capacity, schedule: parseSchedule(row.schedule) };
     },
 
     async saveSettings(s) {
-      await pool.query('UPDATE settings SET phone = $1, address = $2, capacity = $3 WHERE id = 1', [
-        s.phone, s.address, s.capacity,
+      await pool.query('UPDATE settings SET phone = $1, address = $2, capacity = $3, schedule = $4 WHERE id = 1', [
+        s.phone, s.address, s.capacity, JSON.stringify(parseSchedule(s.schedule)),
       ]);
     },
 
@@ -120,6 +140,16 @@ function createPgStore(url) {
 
     async removeEntry(id) {
       const r = await pool.query('DELETE FROM entries WHERE id = $1 RETURNING date, n', [id]);
+      return r.rows[0] || null;
+    },
+
+    // −1: тухайн өдрийн хамгийн сүүлд нэмсэн бүртгэлийг хасна
+    async removeLatest(date) {
+      const r = await pool.query(
+        `DELETE FROM entries WHERE id = (SELECT id FROM entries WHERE date = $1 ORDER BY id DESC LIMIT 1)
+         RETURNING date, n`,
+        [date]
+      );
       return r.rows[0] || null;
     },
 
@@ -189,8 +219,15 @@ function createFileStore(file) {
   return {
     kind: 'file',
     async init() { persist(); },
-    async getSettings() { return { ...db.settings }; },
-    async saveSettings(s) { db.settings = { ...s }; persist(); },
+    async getSettings() { return { ...DEFAULT_SETTINGS, ...db.settings, schedule: parseSchedule(db.settings.schedule) }; },
+    async saveSettings(s) { db.settings = { ...s, schedule: parseSchedule(s.schedule) }; persist(); },
+    async removeLatest(date) {
+      const d = db.days[date];
+      if (!d || !d.entries.length) return null;
+      const e = d.entries.pop();
+      persist();
+      return { date, n: e.n };
+    },
     async getDays(dates) { return pick(dates); },
     async addEntry(date, n, capacity) {
       const d = day(date);
@@ -232,4 +269,4 @@ function createStore() {
   return createFileStore(file);
 }
 
-module.exports = { createStore, FullError, sumEntries, DEFAULT_SETTINGS };
+module.exports = { createStore, FullError, sumEntries, parseSchedule, DEFAULT_SETTINGS, DEFAULT_SCHEDULE, MODES };

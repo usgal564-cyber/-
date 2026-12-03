@@ -14,7 +14,7 @@ const express = require('express');
   }
 })();
 
-const { createStore, FullError, sumEntries } = require('./store');
+const { createStore, FullError, sumEntries, MODES } = require('./store');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
@@ -31,7 +31,7 @@ if (!SESSION_SECRET) {
 const SIGN_KEY = crypto.createHash('sha256').update(SESSION_SECRET + '\0' + ADMIN_PASSWORD).digest();
 
 const store = createStore();
-const ALLOWED_N = [1, 2, 3, 4, 5];
+const ALLOWED_N = [1]; // админ зөвхөн +1 / −1 хийнэ
 const TOKEN_DAYS = 30;
 
 /* ---------- Улаанбаатарын цаг (UTC+8, зуны цаггүй) ---------- */
@@ -77,9 +77,15 @@ function failed(ip) {
 }
 
 /* ---------- state ---------- */
-function summarize(date, d, cap, withEntries) {
+function weekday(date) {
+  return new Date(date + 'T00:00:00Z').getUTCDay();
+}
+function modeOf(date, settings) {
+  return settings.schedule[weekday(date)] || 'go';
+}
+function summarize(date, d, cap, withEntries, mode) {
   const entries = (d && d.entries) || [];
-  const out = { date, used: sumEntries(entries), cap, closed: !!(d && d.closed) };
+  const out = { date, used: sumEntries(entries), cap, closed: !!(d && d.closed), mode: mode || 'go' };
   if (withEntries) out.entries = entries;
   return out;
 }
@@ -90,8 +96,8 @@ async function publicState() {
   return {
     today: dates[0],
     now: Date.now(),
-    settings: { phone: settings.phone, address: settings.address, capacity: settings.capacity },
-    days: dates.map((d) => summarize(d, days[d], settings.capacity, false)),
+    settings: { phone: settings.phone, address: settings.address, capacity: settings.capacity, schedule: settings.schedule },
+    days: dates.map((d) => summarize(d, days[d], settings.capacity, false, modeOf(d, settings))),
   };
 }
 async function adminState() {
@@ -103,7 +109,7 @@ async function adminState() {
     now: Date.now(),
     storage: store.kind,
     settings,
-    days: dates.map((d) => summarize(d, days[d], settings.capacity, true)),
+    days: dates.map((d) => summarize(d, days[d], settings.capacity, true, modeOf(d, settings))),
   };
 }
 
@@ -200,6 +206,7 @@ app.post('/api/admin/entries', auth, wrap(async (req, res) => {
   if (!isDate(date) || !inWindow(date)) return res.status(400).json({ error: 'Зөвхөн өнөөдөр, маргааш, нөгөөдөрт нэмнэ' });
   if (!ALLOWED_N.includes(n)) return res.status(400).json({ error: 'Тоо буруу' });
   const settings = await store.getSettings();
+  if (modeOf(date, settings) !== 'go') return res.status(409).json({ error: 'Энэ өдөр амралтын өдөр — дайвар ачаа явахгүй' });
   try {
     const r = await store.addEntry(date, n, settings.capacity);
     res.json(r);
@@ -219,6 +226,16 @@ app.delete('/api/admin/entries/:id', auth, wrap(async (req, res) => {
   if (!/^\d{1,18}$/.test(req.params.id)) return res.status(400).json({ error: 'id буруу' });
   const r = await store.removeEntry(req.params.id);
   if (!r) return res.status(404).json({ error: 'Олдсонгүй' });
+  res.json(r);
+  broadcast();
+}));
+
+// −1: тухайн өдрийн хамгийн сүүлийн бүртгэлийг хасна
+app.post('/api/admin/days/:date/minus', auth, wrap(async (req, res) => {
+  const { date } = req.params;
+  if (!isDate(date) || !inWindow(date)) return res.status(400).json({ error: 'Өдөр буруу' });
+  const r = await store.removeLatest(date);
+  if (!r) return res.status(409).json({ error: 'Хасах дайвар ачаа алга' });
   res.json(r);
   broadcast();
 }));
@@ -247,7 +264,15 @@ app.put('/api/admin/settings', auth, wrap(async (req, res) => {
   const capacity = Number(b.capacity);
   if (!phone || !address) return res.status(400).json({ error: 'Утас, хаягаа бөглөнө үү' });
   if (!Number.isInteger(capacity) || capacity < 1 || capacity > 999) return res.status(400).json({ error: 'Багтаамж 1–999 байна' });
-  await store.saveSettings({ phone, address, capacity });
+  const current = await store.getSettings();
+  let schedule = current.schedule;
+  if (b.schedule !== undefined) {
+    if (!Array.isArray(b.schedule) || b.schedule.length !== 7 || !b.schedule.every((m) => MODES.includes(m))) {
+      return res.status(400).json({ error: 'Хуваарь буруу' });
+    }
+    schedule = b.schedule;
+  }
+  await store.saveSettings({ phone, address, capacity, schedule });
   res.json({ ok: true });
   broadcast();
 }));
@@ -263,7 +288,7 @@ app.get('/api/admin/history', auth, wrap(async (req, res) => {
   const list = Object.keys(days)
     .sort()
     .reverse()
-    .map((d) => summarize(d, days[d], days[d].cap || settings.capacity, true))
+    .map((d) => summarize(d, days[d], days[d].cap || settings.capacity, true, modeOf(d, settings)))
     .filter((d) => d.entries.length || d.closed);
   res.set('Cache-Control', 'no-store');
   res.json({ today, months, month, days: list });
